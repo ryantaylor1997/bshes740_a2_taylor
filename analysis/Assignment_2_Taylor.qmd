@@ -47,6 +47,10 @@ pacman::p_load(
   tidyverse, here, janitor, 
   gt, knitr, kableExtra
 )
+
+DO_MODEL_FIT <- F
+
+DO_MODEL_COMBO <- F
 ```
 
 # Load files
@@ -830,10 +834,6 @@ model_tbl <- expand_grid(
 ```{r}
 #| label: train svm
 
-DO_MODEL_FIT <- F
-
-DO_MODEL_COMBO <- F
-
 if(DO_MODEL_FIT){
   
   for(i in 1:nrow(model_tbl)){
@@ -855,7 +855,7 @@ if(DO_MODEL_FIT){
     )
     
     save(model_i,
-         file = here("data", 
+         file = here("results", 
                      paste0("trained_svm_", i, ".rda")))
   }
 }
@@ -866,7 +866,7 @@ if(DO_MODEL_COMBO){
   
   for(i in 1:nrow(model_tbl)){
     
-    load(file = here("data", 
+    load(file = here("results", 
                      paste0("trained_svm_", i, ".rda")))
     
     models_loaded <- models_loaded |> 
@@ -879,10 +879,10 @@ if(DO_MODEL_COMBO){
   }
   
   save(models_loaded,
-       file = here("data", "all_trained_svms.rda"))
+       file = here("results", "all_trained_svms.rda"))
   
 } else {
-  load(file = here("data", "all_trained_svms.rda"))
+  load(file = here("results", "all_trained_svms.rda"))
 }
 
 ```

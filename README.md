@@ -1,29 +1,24 @@
 # bshes740_a2_taylor
 
-## Generic Project Directory
+## BSHES 740 Assignment 2
 
-This is a generic project template. It might help to add a brief description.
+This project organizes work for Assignment 2 in BSHES 740 Fall 2026.
 
-When the project has been created, I recommend running
-
-```usethis::use_github(private = TRUE, protocol = "https")```
-
-to create a private remote repo corresponding to this project. If this project
-is edited across multiple machines, it may be necessary to add symbolic links
-to data directories using
-
-```ln -s PATH/TO/DATA data```
+This project involves training two natural language processing models 
+to predict aspect-level sentiment about Twitter posts related to chronic pain therapies.
 
 ## Structure
 
-* `analysis/` is intended to contain all the source R Markdown files that
-implement the analyses for the project.
-* `data/` will either be a symbolic link to an external data directory, or
-a subdirectory
-* `drafts/` will contain relevant paper drafts
-* `literature/` will contain all references
-* `results/` will contain results exported by the analysis files
-* `source/` will contain bare scripts (typically containing functions sourced
-by the full analysis files)
+* `analysis/` contains the source Quarto Markdown file that
+implements the analyses for the project.
+* `data/` contains the training, test, and evaluation data, along with the intermediate trained SVM models
+* `drafts/` contains drafts of the project report
+* `literature/` contains the assignment and data brief
 
 project structured using the [projectr](https://github.com/julia-wrobel/projectr) package.
+
+## Replicating this analysis
+
+To replicate this analysis, first download the three necessary data files, which are not uploaded here for privacy. 
+run the file `Assignment_2_Taylor.qmd`. 
+If running it for the first time on your computer, 
