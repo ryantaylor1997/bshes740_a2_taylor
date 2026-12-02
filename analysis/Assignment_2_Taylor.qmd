@@ -1,0 +1,1130 @@
+---
+title: "BSHES 740 Assignment 2"
+author: "Ryan Taylor"
+format: 
+  pdf:
+    number-depth: 4
+    mainfont: Times New Roman
+    include-in-header:
+      - text: |
+          \usepackage{makecell}
+          \usepackage{longtable}
+          \usepackage{mathrsfs}
+          \usepackage{fvextra}
+          \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+    include-before-body:
+      - text: |
+          \RecustomVerbatimEnvironment{verbatim}{Verbatim}{
+          showspaces = false,
+          showtabs = false,
+          breaksymbolleft={},
+          breaklines}
+    df-print: kable
+    knitr:
+      opts_chunk:
+        echo: true,
+        include: true
+        message: false
+        warning: false
+        results: markup
+        fig.align: center
+        fig.height: 5
+        fig.width: 7
+        fig.path: "../results/"
+        R.options:
+          scipen: 999
+          knitr.kable.NA: ""
+editor: source
+---
+
+```{r}
+#| label: setup
+
+rm(list = ls()); gc()
+
+pacman::p_load(
+  tm, caret, mlapi, e1071, slam, ngramrr, wordcloud, SnowballC, reshape2,
+  tidyverse, here, janitor, 
+  gt, knitr, kableExtra
+)
+```
+
+# Load files
+
+First, we load the three csv files.
+
+```{r}
+#| label: load tweets
+
+train <- read_csv(here("data", "train.csv"))
+
+holdout <- read_csv(here("data", "dev.csv"))
+
+test <- read_csv(here("data", "test_without_labels.csv"))
+```
+
+# Data cleaning
+
+Next, we get a better understanding of the "therapy" field. We find that the therapy listed in the dataset always appears in the lowercase version of the tweet text. This suggests that we do not need to identify misspellings in the text in order to identify multiple aspects.
+
+Then, we match all mentions of any therapy that appears in the 3 data sets.
+
+```{r}
+#| label: identify multiple therapies
+
+# Combine all data sets
+combo_df <- bind_rows(
+  train |> mutate(source = "train"),
+  holdout |> mutate(source = "eval"),
+  test |> mutate(source = "test")
+) |> 
+  mutate(text_lower = str_to_lower(text),
+         tweet_id_txt = format(tweet_id, scientific = FALSE, trim = TRUE))
+
+# Make sure labeled therapy always shows up in text
+combo_df <- combo_df |> 
+  mutate(therapy_in_text = as.numeric(str_detect(text_lower, therapy)))
+
+## Identify instances where multiple matches show up in text
+
+# Identify additional names that could be missed
+alt_therapies <- tribble(
+  ~therapy_name, ~therapy_cln,
+  "xanax", "alprazolam",
+  "klonopin", "clonazepam",
+  "valium", "diazepam",
+  "hysingla", "hydrocodone",
+  "vantrela", "hydrocodone",
+  "zohydro", "hydrocodone",
+  "ativan", "lorazepam",
+  "\\bversed\\b", "midazolam",
+  "restoril", "temazepam",
+  "ultram", "tramadol",
+  "halcion", "triazolam",
+)
+
+# Create string to match any therapy
+all_therapy_match <- paste0(
+  "(",
+  paste(sort(unique(combo_df$therapy)), collapse = ")|("),
+  # ")|(",
+  # paste(sort(unique(alt_therapies$therapy_name)), collapse = ")|("),
+  ")"
+)
+
+# Create dictionary to clean and standardize therapy names
+therapy_dict <- alt_therapies |> 
+  bind_rows(tibble(therapy_name = sort(unique(combo_df$therapy)))) |> 
+  mutate(therapy_cln = coalesce(therapy_cln, therapy_name))
+
+# Match therapy mentions in tweet text
+combo_df_long <- combo_df |> 
+  mutate(any_therapy = str_match_all(text_lower, all_therapy_match)) |> 
+  # Split text by therapy matches
+  mutate(text_lower_chunks = map(
+    text_lower, 
+    \(x) str_split(x, all_therapy_match, simplify = T)
+  )) |> 
+  # If the same therapy is mentioned multiple times, condense to 1
+  mutate(therapy_matches = map(any_therapy, \(x) na.omit(x[,1]))) |> 
+  mutate(therapy_match = map(therapy_matches, \(x) unique(x))) |> 
+  unnest_longer(therapy_match) |> 
+  left_join(therapy_dict, by = c("therapy_match" = "therapy_name")) |> 
+  group_by(tweet_id) |> 
+  mutate(num_therapies = length(unique(therapy_cln))) |> 
+  ungroup()
+```
+
+Next, we use rule-based methods to identify aspects whose sentiments potentially differ from the document-level label. 
+
+We use regular expressions to identify "comparison markers" in the text. For any instance of a comparison marker, we manually inspect the tweet to determine whether aspects should be relabeled.
+
+```{r}
+#| label: identify potential differing sentiments
+
+# Identify comparison markers
+# https://universaldependencies.org/treebanks/en_ewt/index.html
+comp_markers <- c(
+  #Cmp
+  "more", "better", "less", "larger", "bigger", 
+  "earlier", "smaller", "higher", "older", "greater",
+  "later", "longer", "further", "sooner", "closer", "higher",
+  # Dem
+  "than", "now", "but",
+  # ExtPos Adv
+  "instead",
+  # Manual additions
+  "versus", "vs"
+  )
+
+comp_marker_match <- paste0(
+  "\\b", paste0(comp_markers, collapse = "\\b|\\b"), "\\b|",
+  "compar|differ|substitute"
+)
+
+all_possible_unlabeled_count <- combo_df_long |> 
+  filter(therapy_cln != therapy & source != "test") |> 
+  distinct(tweet_id_txt) |> 
+  nrow()
+
+# Identify sentiments for unlabeled therapies
+combo_unlabeled <- combo_df_long |> 
+  filter(therapy_cln != therapy & 
+           str_detect(text_lower, comp_marker_match) &
+           source != "test") |> 
+  distinct(tweet_id_txt, text, label, therapy, therapy_matches) |> 
+  arrange(tweet_id_txt)
+
+# Also identify potential multi-sentiment test tweets
+test_mult <- combo_df_long |> 
+  filter(therapy_cln != therapy & 
+           str_detect(text_lower, comp_marker_match) &
+           source == "test") |> 
+  distinct(tweet_id_txt, text, label, therapy, therapy_matches) |> 
+  arrange(tweet_id_txt)
+```
+
+```{r}
+#| label: list adjustments to make
+
+ids_to_adj <- c(
+  "1399399300577251328",
+  "1402683714358874112",
+  "1402749064236748800",
+  "1411056708332441600",
+  "1411883227405500416",
+  "1416124082563821568",
+  "1419775980969750528",
+  "1444320554031489024",
+  "1444919011691700224",
+  "1447762486699216896",
+  "1451062955726950400",
+  "1459374556066549760",
+  "1463128997747961856",
+  "1465747683067400192",
+  "1483099368395886592",
+  "1483582139283251200",
+  "1485270947691118592",
+  "1486028274627133440",
+  "1487048476068237312",
+  "1500872590499344384",
+  "1504582832450158592",
+  "1506662629124698112",
+  "1513563388437221376",
+  "1515079944765788160",
+  "1519102125632012288",
+  "1520407176593952768",
+  "1520450289995812864",
+  "1526699517311082496",
+  "1532743080364883968",
+  "1549473506957697024",
+  "1554319963422199808"
+)
+```
+
+```{r}
+#| label: adjust labels
+
+combo_df_long <- combo_df_long |> 
+  mutate(label_adj = case_when(
+    tweet_id_txt == "1399399300577251328" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1402683714358874112" & therapy_match == "adderall" ~ "positive",
+    tweet_id_txt == "1402749064236748800" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1411056708332441600" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1411883227405500416" & therapy_match == "alprazolam" ~ "positive",
+    tweet_id_txt == "1416124082563821568" & therapy_match != "cannabis" ~ "negative",
+    tweet_id_txt == "1419775980969750528" & therapy_match == "lorazepam" ~ "neutral",
+    tweet_id_txt == "1444320554031489024" & therapy_match == "cbd" ~ "neutral",
+    tweet_id_txt == "1444320554031489024" & therapy_match == "massage" ~ "neutral",
+    tweet_id_txt == "1444919011691700224" & therapy_match == "adderall" ~ "positive",
+    tweet_id_txt == "1447762486699216896" & therapy_match == "adderall" ~ "negative",
+    tweet_id_txt == "1451062955726950400" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1459374556066549760" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1463128997747961856" & therapy_match == "diazepam" ~ "positive",
+    tweet_id_txt == "1465747683067400192" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1483099368395886592" & therapy_match == "vyvanse" ~ "neutral",
+    tweet_id_txt == "1483582139283251200" & therapy_match != "cbd" ~ "negative",
+    tweet_id_txt == "1485270947691118592" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1486028274627133440" & therapy_match != "alprazolam" ~ "negative",
+    tweet_id_txt == "1487048476068237312" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1500872590499344384" & therapy_match == "adderall" ~ "positive",
+    tweet_id_txt == "1504582832450158592" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1506662629124698112" & therapy_match == "ritalin" ~ "positive",
+    tweet_id_txt == "1513563388437221376" & therapy_match == "adderall" ~ "neutral",
+    tweet_id_txt == "1515079944765788160" & therapy_match == "ritalin" ~ "negative",
+    tweet_id_txt == "1519102125632012288" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1520407176593952768" & therapy_match == "ritalin" ~ "positive",
+    tweet_id_txt == "1520450289995812864" & therapy_match == "vyvanse" ~ "positive",
+    tweet_id_txt == "1526699517311082496" & therapy_match == "ritalin" ~ "neutral",
+    tweet_id_txt == "1532743080364883968" & therapy_match == "tramadol" ~ "neutral",
+    tweet_id_txt == "1549473506957697024" & therapy_match == "cbd" ~ "positive",
+    tweet_id_txt == "1554319963422199808" & therapy_match != "cbd" ~ "neutral",
+    T ~ label
+  ))
+```
+
+Next, for instances where multiple therapies are named in the same tweet and a comparative marker is present, we separate the text into aspects with context about each individual therapy. Specifically, for each therapy mentioned, we only keep the text from the therapy before the therapy of interest to the therapy after the therapy of interest. On the other hand, if no comparative marker is present, we keep the context from the entire tweet, assuming that the entire tweet is relevant for every therapy mentioned.
+
+```{r}
+#| label: separate into aspects
+
+combo_df_long <- combo_df_long |> 
+  # Identify which therapy match number this row is
+  mutate(therapy_match_num = map2(therapy_matches, therapy_match,
+                                  \(plur, sing) which(plur == sing))) |> 
+  # Identify numbers of chunks before and after this therapy match
+  mutate(
+    match_chunks = pmap(
+      list(therapy_match_num, text_lower_chunks, therapy_match),
+      \(num, txt, ther) map(
+        num, 
+        \(ind) c(txt[ind], ther, txt[ind+1])
+        )
+      )
+    )|> 
+  # Remove overlapping text chunks (i.e. same therapy is mentioned twice in a row)
+  mutate(
+    match_chunks_dedup = map(match_chunks, 
+                             \(x) unlist(x)[which(unlist(x) != unlist(x)[-1])])
+    ) |> 
+  # Convert these chunks back into a character string
+  mutate(text_aspect = map_chr(match_chunks_dedup,
+                               \(x) paste(x, collapse = ""))) |> 
+  # If no comparative marker was used, keep entire tweet for reference
+  mutate(
+    text_adj = if_else(
+        num_therapies > 1 & 
+          str_detect(text_lower, comp_marker_match), text_aspect, text_lower)
+  )
+
+```
+
+# Data summaries
+
+After this data cleaning process, we summarize the information provided in the data, and especially look at the number of appearances of each therapy in our data.
+
+## Number of tweets and tweet IDs
+
+```{r}
+#| label: information
+
+# Check that the two data sets have the same info
+all.equal(names(train), names(eval))
+
+# List names of first set
+names(train)
+
+cat("Training Tweets:", nrow(train), "\n")
+cat("Evaluation Tweets:", nrow(holdout), "\n")
+cat("Unlabeled Tweets:", nrow(test), "\n")
+
+cat("Training Unique IDs:", length(unique(train$tweet_id)), "\n")
+cat("Evaluation Unique IDs:", length(unique(holdout$tweet_id)), "\n")
+cat("Evaluation Unique IDs:", length(unique(test$tweet_id)), "\n")
+```
+
+```{r}
+#| label: aspects by data
+
+# Summarize number of tweets and number of aspects per data source
+source_n_summ <- combo_df_long |> 
+  group_by(source) |> 
+  summarize(source_tweets = n_distinct(tweet_id),
+            source_aspects = n()) |> 
+  ungroup()
+
+source_tweet_summ <- source_n_summ |> 
+  select(-source_aspects)
+```
+
+## Sentiments
+
+```{r}
+#| label: summarize sentiments
+
+sentiment_summ <- combo_df_long |> 
+  group_by(source, label_adj) |> 
+  summarize(n = n()) |> 
+  ungroup() |> 
+  left_join(source_n_summ) |> 
+  mutate(sentiment_pct = n / source_aspects)
+```
+
+
+## Therapies listed in data
+
+```{r}
+#| label: therapy count
+
+# Tally therapies
+ther_tally <- combo_df_long |> 
+  group_by(source, therapy_match) |> 
+  mutate(source_ther_n = n()) |> 
+  ungroup() |> 
+  group_by(source, therapy_match, source_ther_n, label_adj) |> 
+  summarize(source_ther_label_n = n()) |> 
+  ungroup() |> 
+  left_join(source_tweet_summ) |> 
+  mutate(ther_source_pct = source_ther_n / source_tweets,
+         ther_label_pct = source_ther_label_n / source_ther_n) |> 
+  arrange(source, desc(ther_source_pct))
+
+ther_tally_cln <- ther_tally |> 
+  mutate(across(matches("pct"),
+                \(x) scales::label_percent(accuracy = 0.1)(x))) |> 
+  pivot_wider(names_from = label_adj, 
+              values_from = ther_label_pct,
+              id_cols = c(source, therapy_match, source_ther_n, ther_source_pct))
+
+ther_tally_cln |> filter(source == "train") |> 
+  select(-c(source, "NA")) |> 
+  kbl(caption = "Therapies in Training Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapy", "Tweets", "Pct. Tweets", "Pct. Negative", "Pct. Neutral", "Pct. Positive")) |> 
+  kable_styling(full_width = F)
+
+ther_tally_cln |> filter(source == "eval") |>  
+  select(-c(source, "NA")) |> 
+  kbl(caption = "Therapies in Evaluation Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapy", "Tweets", "Pct. Tweets", "Pct. Negative", "Pct. Neutral", "Pct. Positive")) |> 
+  kable_styling(full_width = F)
+
+ther_tally_cln |> filter(source == "test") |> 
+  select(-c(source, negative, neutral, positive, "NA")) |> 
+  kbl(caption = "Therapies in Test Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapy", "Tweets", "Pct. Tweets")) |>
+  kable_styling(full_width = F)
+```
+
+## Summarize multiple therapies
+
+We also summarize the instances of multiple therapies appearing in the same tweet.
+
+```{r}
+#| label: multiple therapy pairs
+
+mult_thers <- combo_df_long |> 
+  distinct(source, tweet_id_txt, num_therapies, therapy_matches) |> 
+  mutate(therapy_combo = map_chr(therapy_matches,
+                                 \(x) paste(sort(x), collapse = "+")))
+
+mult_ther_summ <- mult_thers |> 
+  group_by(source, therapy_combo, num_therapies) |> 
+  summarize(tweets = n()) |> 
+  ungroup() |> 
+  left_join(source_tweet_summ) |> 
+  mutate(source_pct = tweets / source_tweets) |> 
+  arrange(source, desc(tweets)) |> 
+  filter(num_therapies > 1) |> 
+  select(-source_tweets) |> 
+  mutate(source_pct = scales::label_percent(accuracy = 0.01)(source_pct))
+
+mult_ther_summ |> filter(source == "train") |> 
+  select(-c(source, num_therapies)) |> 
+  kbl(caption = "Multiple Therapies in Training Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapies", "Tweets", "Pct. Tweets")) |> 
+  kable_styling(full_width = F)
+
+mult_ther_summ |> filter(source == "eval") |> 
+  select(-c(source, num_therapies)) |> 
+  kbl(caption = "Multiple Therapies in Evaluation Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapies", "Tweets", "Pct. Tweets")) |> 
+  kable_styling(full_width = F)
+  
+mult_ther_summ |> filter(source == "test") |> 
+  select(-c(source, num_therapies)) |> 
+  kbl(caption = "Multiple Therapies in Test Data",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Therapies", "Tweets", "Pct. Tweets")) |> 
+  kable_styling(full_width = F)
+```
+
+## Summarize multiple therapy filters
+
+Next, at a more general level, we show how common multiple aspects were identified in the data.
+
+```{r}
+#| label: describe filtering
+
+filter_summ <- combo_df_long |> 
+  distinct(tweet_id_txt, source, num_therapies, text_lower) |> 
+  left_join(source_tweet_summ) |> 
+  mutate(category = case_when(
+    num_therapies == 1 ~ "Single",
+    num_therapies > 1 & !str_detect(text_lower, comp_marker_match) ~ "Multiple without Comparison",
+    T ~ "Multiple with Comparison"
+  )) |> 
+  group_by(source, category, source_tweets) |> 
+  summarize(tweets = n()) |> 
+  ungroup() |> 
+  mutate(category = fct_rev(category),
+         cat_pct = tweets / source_tweets) |> 
+  mutate(cat_pct = scales::label_percent(accuracy = 0.1)(cat_pct)) |> 
+  arrange(desc(source), category) |> 
+  select(-source_tweets)
+
+filter_summ |> 
+  kbl(caption = "Result of Filtering",
+      booktabs = T,
+      format.args = list(big.mark = ","),
+      col.names = c("Data", "Category", "Tweets", "Pct. Tweets")) |> 
+  kable_styling(full_width = F)
+```
+
+# Preprocessing
+
+Having separated the data into aspect-level "documents," we now preprocess the data into a document-term matrix. We transformed to lowercase above. Now, we also remove punctuation, numbers, URLs, and stopwords. We then mask all therapy names, then stem all words in the documents. Finally, since we plan to run a model using unigrams, bigrams, and trigrams, we remove any tweet in which fewer than 4 words remain.
+
+```{r}
+#| label: create corpus
+
+combo_df_long <- combo_df_long |> 
+  mutate(asp_num = 1:n())
+
+tweet_text_corpus <- VCorpus(VectorSource(combo_df_long$text_adj))
+    
+```
+
+
+
+```{r}
+#| label: preprocess
+
+# Remove ampersands so we don't have "amp" remaining as a word
+
+removeAmpersands <- function(x) gsub("\\&amp\\;", "", x)
+
+tweet_text_corpus <- tm_map(tweet_text_corpus, 
+                            content_transformer(removeAmpersands))
+
+# Remove punctuation
+tweet_text_corpus <- tm_map(tweet_text_corpus, 
+                            content_transformer(removePunctuation),
+                            ucp = T)
+
+# Mask therapy
+maskTherapies <- function(x) gsub(all_therapy_match, "<therapy>", x)
+
+tweet_text_corpus <- tm_map(tweet_text_corpus, 
+                            content_transformer(maskTherapies))
+
+# Remove numbers
+tweet_text_corpus <- tm_map(tweet_text_corpus, 
+                            content_transformer(removeNumbers))
+
+# Remove URLs
+removeURLs <- function(x) gsub("http[[:alnum:]]+", "", x)
+
+tweet_text_corpus <- tm_map(tweet_text_corpus, 
+                            content_transformer(removeURLs))
+
+# Remove stop words
+my_stops <- c(removePunctuation(stopwords("english")),
+              "also", "can")
+
+tweet_text_corpus <- tm_map(
+  tweet_text_corpus, 
+  content_transformer(removeWords),
+  words = my_stops
+)
+
+# Stem words
+tweet_text_corpus <- tm_map(
+  tweet_text_corpus, 
+  content_transformer(stemDocument)
+)
+
+# Remove stopwords from stemmed words
+tweet_text_corpus <- tm_map(
+  tweet_text_corpus, 
+  content_transformer(removeWords),
+  words = my_stops
+)
+
+# Remove tweets that are too short for trigrams
+# Find single-word tweets
+words_per_text <- map_dbl(
+  tweet_text_corpus$content,
+  function(x){
+    length(unlist(strsplit(x$content, split = " ")))
+  }
+)
+
+indices_too_short <- which(words_per_text < 4)
+
+indices_enough_words <- which(words_per_text >= 4)
+
+# Remove anything below trigram IDF size
+tweet_text_corpus <- tweet_text_corpus[indices_enough_words]
+
+# Also filter full data to this subset
+combo_df_filter <- combo_df_long[indices_enough_words,]
+```
+
+After excluding some of the shortest tweets, we summarize the tweets excluded.
+
+```{r}
+#| label: summarize excluded short tweets
+
+# Identify which tweets we're excluding in this approach
+combo_df_exc <- combo_df_long[indices_too_short,]
+
+# Summarize sources and therapies
+exc_summ <- combo_df_exc |> 
+  group_by(source, therapy_match, label) |> 
+  summarize(n = n()) |> 
+  ungroup() |> 
+  pivot_wider(names_from = label, values_from = n, values_fill = 0) |> 
+  mutate(total = positive + negative + neutral + `NA`,
+         .after = therapy_match) |> 
+  arrange(desc(total))
+
+# Summarize sources alone
+exc_source_summ <- exc_summ |> 
+  group_by(source) |> 
+  summarize(n = sum(total)) |> 
+  ungroup() |> 
+  left_join(source_n_summ) |> 
+  mutate(pct_tweets = n / source_tweets,
+         pct_aspects = n / source_aspects)
+```
+
+## Document-Term Matrices
+
+Next, we create two document-term matrices of unigrams, bigrams, and trigrams: Term Frequency and TF-IDF. To create these, we filter to only training data tweets.
+
+```{r}
+#| label: dtms
+
+# Filter corpus to training, evaluation, and test data
+corpus_train <- tweet_text_corpus[which(combo_df_filter$source == "train")]
+
+corpus_eval <- tweet_text_corpus[which(combo_df_filter$source == "eval")]
+
+corpus_test <- tweet_text_corpus[which(combo_df_filter$source == "test")]
+
+ # Create doc term matrices from training data
+dtm_train_all <- dtm2(corpus_train, ngmin = 1, ngmax = 3,
+                      control = list(weighting = "weightTf"))
+
+# Remove sparse terms from each
+dtm_train_tf <- removeSparseTerms(dtm_train_all, 0.9975)
+
+# Identify terms to include in full DTMs
+dtm_terms <- Terms(dtm_train_tf)
+
+# Remove therapy masks
+dtm_terms <- setdiff(dtm_terms, 
+                     c("<therapy>", 
+                       "<therapy> <therapy>", 
+                       "<therapy> <therapy> <therapy>"))
+
+# Make corresponding training, evaluation, and test document term matrices
+dtm_train <- DocumentTermMatrix(
+  corpus_train, 
+  control = list(tokenize = function(x) ngramrr(x, ngmin = 1, ngmax = 3),
+                 weighting = "weightTfIdf",
+                 dictionary = dtm_terms)
+  )
+
+dtm_eval <- DocumentTermMatrix(
+  corpus_eval, 
+  control = list(tokenize = function(x) ngramrr(x, ngmin = 1, ngmax = 3),
+                 weighting = "weightTfIdf",
+                 dictionary = dtm_terms)
+)
+
+dtm_test <- DocumentTermMatrix(
+  corpus_test, 
+  control = list(tokenize = function(x) ngramrr(x, ngmin = 1, ngmax = 3),
+                 weighting = "weightTfIdf",
+                 dictionary = dtm_terms)
+)
+```
+
+# Train Models
+
+We choose to train a K-Nearest Neighbor model based on cosine similarity between N-gram vectors and a Support Vector Machine.
+
+## KNN
+
+First, we implement the K-nearest neighbors model. To do this without converting the sparse document-term matrices to base R matrices, we calculate the cosine similarity matrix between the training matrix and the evaluation matrix as well as the cosine similarity matrix between the training matrix and the test matrix.
+
+### Cosine Similarity
+
+```{r}
+#| label: cosine similarity
+
+# For denominator, calculate norm of each row
+norms_train <- sqrt(row_sums(dtm_train^2))
+
+norms_eval <- sqrt(row_sums(dtm_eval^2))
+
+norms_test <- sqrt(row_sums(dtm_test^2))
+
+# For numerator, calculate crossproducts
+xprod_train_eval <- slam::tcrossprod_simple_triplet_matrix(dtm_train, dtm_eval)
+
+xprod_train_test <- slam::tcrossprod_simple_triplet_matrix(dtm_train, dtm_test)
+
+# Calculate cosine similarities
+cos_mx_train_eval <- xprod_train_eval / (norms_train %*% t(norms_eval))
+
+cos_mx_train_test <- xprod_train_test / (norms_train %*% t(norms_test))
+
+```
+
+### Data Frame Form and Training Labels
+
+```{r}
+#| label: convert cosine to data frame form
+
+label_df <- combo_df_long |> 
+  select(label_adj, asp_num)
+
+# Convert to data frame form
+cos_df_train_eval <- reshape2::melt(cos_mx_train_eval) |> 
+  clean_names() |> 
+  rename(asp_num_train = docs,
+         asp_num_eval = docs_2) |> 
+  filter(!is.na(value)) |> 
+  arrange(asp_num_eval, desc(value)) |> 
+  group_by(asp_num_eval) |> 
+  slice_head(n = 50) |> 
+  ungroup() |> 
+  left_join(label_df |> 
+              rename(label_train = label_adj,
+                     asp_num_train = asp_num))
+
+cos_df_train_test <- reshape2::melt(cos_mx_train_test) |> 
+  clean_names() |> 
+  rename(asp_num_train = docs,
+         asp_num_test = docs_2) |> 
+  filter(!is.na(value)) |> 
+  arrange(asp_num_test, desc(value)) |> 
+  group_by(asp_num_test) |> 
+  slice_head(n = 50) |> 
+  ungroup() |> 
+  left_join(label_df |> 
+              rename(label_train = label_adj,
+                     asp_num_train = asp_num))
+```
+
+### Summarizing "votes"
+
+```{r}
+#| label: summarizing k nearest neighbors for different k
+
+k_opts <- seq(7, 45, 2)
+
+eval_k_df <- NULL
+
+for(k in k_opts){
+  eval_neighbor_summ <- cos_df_train_eval |> 
+    group_by(asp_num_eval) |> 
+    slice(1:k) |> 
+    group_by(asp_num_eval, label_train) |> 
+    summarize(n = n() / k) |> 
+    ungroup() |> 
+    pivot_wider(names_from = label_train,
+                values_from = n,
+                values_fill = 0,
+                names_prefix = "pct_") |> 
+    mutate(label_pred = case_when(
+      pct_positive > pct_negative & pct_positive > pct_neutral ~ "positive",
+      pct_negative > pct_positive & pct_negative > pct_neutral ~ "negative",
+      T ~ "neutral"
+    )) |> 
+    mutate(k_num = k, .after = asp_num_eval)
+  
+  eval_k_df <- bind_rows(eval_k_df, eval_neighbor_summ)
+}
+
+# Merge actual labels
+eval_k_df <- eval_k_df |> 
+  left_join(label_df |> 
+              rename(asp_num_eval = asp_num,
+                     label_actual = label_adj)) |> 
+  mutate(across(matches("label"), \(x) factor(x)))
+```
+
+### Evaluating performance
+
+```{r}
+#| label: KNN evaluation
+
+k_confusion <- map(k_opts,
+                   \(x) with(eval_k_df |> filter(k_num == x),
+                             confusionMatrix(data = label_pred,
+                                             reference = label_actual)))
+
+k_table <- tibble(
+  k_num = k_opts,
+  accuracy = map_dbl(k_confusion, \(x) x$overall["Accuracy"]),
+  f1 = map(k_confusion, \(x) enframe(x$byClass[, "F1"]) |> 
+             mutate(name = str_match(name, "Class: (.*)")[,2]) |> 
+             pivot_wider(names_prefix = "f1_"))
+) |> 
+  unnest_wider(f1) |> 
+  mutate(f1_macro = rowSums(across(matches("f1")), na.rm = T) / 3) |> 
+  arrange(desc(f1_macro))
+```
+
+## SVM
+
+Next, we optimize a Support Vector Machine.
+
+With the data cleaned, we train support vector machines to classify the airline sentiment in our data. We train multiple models to tune the hyperparameters. Specifically, we test the classification performance of the kernel options Linear, Polynomial, and Radial Basis with the cost parameters 1, 2, 4, 8, and 16. This leads to 15 different models. We make predictions and generate a confusion matrix for each model, and display the statistics below.
+
+We also note that there is an argument called `class.weights` to add weights to each class. We do not include this parameter in these tests.
+
+### Convert to data frames
+
+```{r}
+#| label: create data
+
+# Make data frames
+train_df <- as.data.frame(as.matrix(dtm_train))
+
+eval_df <- as.data.frame(as.matrix(dtm_eval))
+
+# Add sentiment
+train_df$sentiment <- with(combo_df_filter |> 
+  filter(source == "train"),
+  factor(label_adj)
+)
+
+eval_df$sentiment <- with(combo_df_filter |> 
+  filter(source == "eval"),
+  factor(label_adj)
+)
+
+```
+
+### Set hyperparameters
+
+```{r}
+#| label: set hyperparameters
+
+# Define hyperparameters
+model_tbl <- expand_grid(
+  kernel = c("linear", "polynomial", "radial"),
+  cost = 2^c(0:7),
+  weights = c("NULL", "inverse")
+) |> 
+  mutate(model_num = 1:n())
+```
+
+### Train models
+
+```{r}
+#| label: train svm
+
+DO_MODEL_FIT <- F
+
+DO_MODEL_COMBO <- F
+
+if(DO_MODEL_FIT){
+  
+  for(i in 1:nrow(model_tbl)){
+    
+    # Retrieve parameters
+    params_i <- model_tbl[i,]
+    
+    # Clean class weights argument
+    weights_cln <- if(params_i$weights == "NULL"){ NULL } else { 
+        params_i$weights
+      }
+    
+    # Fit SVM
+    model_i <- svm(
+      sentiment ~ ., data = train_df,
+      kernel = params_i$kernel,
+      cost = params_i$cost,
+      class.weights = weights_cln
+    )
+    
+    save(model_i,
+         file = here("data", 
+                     paste0("trained_svm_", i, ".rda")))
+  }
+}
+
+if(DO_MODEL_COMBO){
+  
+  models_loaded <- NULL
+  
+  for(i in 1:nrow(model_tbl)){
+    
+    load(file = here("data", 
+                     paste0("trained_svm_", i, ".rda")))
+    
+    models_loaded <- models_loaded |> 
+      bind_rows(
+        tibble_row(
+          model_num = i,
+          model = list(model_i)
+        )
+      )
+  }
+  
+  save(models_loaded,
+       file = here("data", "all_trained_svms.rda"))
+  
+} else {
+  load(file = here("data", "all_trained_svms.rda"))
+}
+
+```
+
+### Calculate performance
+
+```{r}
+#| label: get svm performance
+
+# Get performance metrics for each model
+model_res_tbl <- models_loaded |> 
+  # Make predictions
+  mutate(predictions = map(model, \(x) predict(x, newdata = eval_df))) |> 
+  # Get confusion matrix
+  mutate(confusion = map(predictions, \(x) confusionMatrix(x, eval_df$sentiment))) |> 
+  mutate(accuracy = map_dbl(confusion, \(x) x$overall["Accuracy"]),
+         f1 = map(confusion, \(x) enframe(x$byClass[, "F1"]) |> 
+                    mutate(name = str_match(name, "Class: (.*)")[,2]) |> 
+                    pivot_wider(names_prefix = "f1_"))) |> 
+  select(-confusion) |> 
+  unnest_wider(f1)
+```
+
+### Review performance
+
+```{r}
+#| label: plot svm statistics
+
+model_stats <- model_res_tbl |> 
+  mutate(f1_macro = rowSums(across(matches("f1")), na.rm = T) / 3) |> 
+  select(model_num, matches("accuracy|f1")) |> 
+  left_join(model_tbl) |>
+  # Sort by macro-average F1
+  arrange(desc(f1_macro)) |> 
+  select(model_num, all_of(names(model_tbl)), everything())
+```
+
+```{r}
+#| label: compare best models
+
+# Compare best KNN and best SVM
+model_best_summ <- tibble(
+  model = c("Best SVM", "Best KNN"),
+  hyperparameters = c(
+    paste0(model_stats$kernel[1], " kernel + ", 
+           model_stats$cost[1], " cost + ",
+           model_stats$weights[1], "class weights"),
+    paste0("K = ", k_table$k_num[1])
+  )
+) |> 
+  bind_cols(
+    bind_rows(
+      model_stats |> slice(1) |> select(matches("accuracy|f1")),
+      k_table |> slice(1) |> select(matches("accuracy|f1"))
+      )
+  )
+
+# Best SVM has better macro-averaged F1 score
+model_final <- models_loaded$model[[model_stats$model_num[1]]]
+```
+
+# Predict on Test Data
+
+```{r}
+#| label: predict on test
+
+# Create data frame
+test_df <- as.data.frame(as.matrix(dtm_test))
+
+# Make predictions
+test_pred_df <- tibble(
+  asp_num = row.names(test_df),
+  label_pred = predict(model_final, newdata = test_df)
+)
+
+# Summarize frequencies of predictions
+tabyl(test_pred_df, label_pred)
+
+# Create data set from predictions
+test_pred_df <- test_pred_df |> 
+  mutate(asp_num = as.numeric(asp_num)) |> 
+  left_join(combo_df_long |> filter(source == "test"))
+  
+```
+
+# Compare sentiment distributions
+
+```{r}
+#| label: plot sentiment distributions
+
+test_top <- ther_tally |>
+  filter(source == "eval") |>
+  distinct(therapy_match, source_ther_n, ther_source_pct) |>
+  arrange(desc(ther_source_pct)) |> 
+  slice_head(n=6)
+
+test_top_summ <- test_pred_df |> 
+  group_by(therapy_match) |> 
+  mutate(ther_n = n()) |> 
+  ungroup() |> 
+  mutate(ther_n_rank = dense_rank(-ther_n)) |> 
+  filter(ther_n_rank <= 6) |> 
+  mutate(therapy_label = paste0(therapy_match, "\n(N = ", 
+                                scales::label_comma()(ther_n), ")")) |> 
+  mutate(therapy_match = fct_reorder(therapy_match, ther_n, .desc = T),
+         therapy_label = fct_reorder(therapy_label, ther_n, .desc = T)) |> 
+  group_by(therapy_match, ther_n, therapy_label, label_pred) |> 
+  summarize(ther_label_n = n()) |> 
+  ungroup() |> 
+  group_by(therapy_match) |> 
+  mutate(label_ther_pct = ther_label_n / ther_n) |> 
+  ungroup() |> 
+  mutate(pct_test = map2(ther_label_n, ther_n, 
+                         \(x, n) prop.test(x, n))) |> 
+  mutate(pct_lower = map_dbl(pct_test, \(x) x$conf.int[1]),
+         pct_upper = map_dbl(pct_test, \(x) x$conf.int[2]))
+
+plot_test_top_ther <- ggplot(test_top_summ,
+                             aes(x = therapy_label, y = label_ther_pct, fill = label_pred)) +
+  geom_col(position = "dodge") +
+  geom_errorbar(aes(ymin = pct_lower, ymax = pct_upper),
+                position = "dodge", alpha = 0.4) +
+  theme(legend.position = "bottom") +
+  scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
+  labs(x = "Therapy", 
+       y = "Pct. of Therapy Tweets",
+       fill = "Sentiment")
+
+plot_test_top_ther
+```
+
+
+# 6: Word Clouds
+
+```{r}
+#| label: word clouds
+
+wordcloud(tweet_text_corpus[inds_1], 
+          min.freq=10, 
+          max.words=200, 
+          scale=c(1.5,.1), 
+          random.order=FALSE, 
+          colors=brewer.pal(9, "Set1"))
+
+wordcloud(tweet_text_corpus[inds_2], 
+          min.freq=10, 
+          max.words=200, 
+          scale=c(1.5,.1), 
+          random.order=FALSE, 
+          colors=brewer.pal(9, "Set1"))
+
+# Save to files
+png(here("results", "cloud1.png"), width = 800, height = 800, res = 400)
+wordcloud(tweet_text_corpus[inds_1], 
+                min.freq=10, 
+                max.words=200, 
+                scale=c(1.5,.1), 
+                random.order=FALSE, 
+                colors=brewer.pal(9, "Set1"))
+dev.off()
+
+png(here("results", "cloud2.png"), width = 800, height = 800, res = 400)
+wordcloud(tweet_text_corpus[inds_2], 
+                min.freq=10, 
+                max.words=200, 
+                scale=c(1.5,.1), 
+                random.order=FALSE, 
+                colors=brewer.pal(9, "Set1"))
+dev.off()
+
+```
+
+# 7: Frequency figures
+
+```{r}
+#| label: frequency counts
+
+term_counts <- tibble(
+  keyword = c("methadone", "suboxone", "fentanyl"),
+  terms_1 = c(
+    col_sums(doc_term_mx[inds_1, "methadon"]),
+    col_sums(doc_term_mx[inds_1, "suboxon"]),
+    col_sums(doc_term_mx[inds_1, "fentanyl"])
+  ),
+  docs_1 = c(
+    col_sums(doc_term_mx_bin[inds_1, "methadon"]),
+    col_sums(doc_term_mx_bin[inds_1, "suboxon"]),
+    col_sums(doc_term_mx_bin[inds_1, "fentanyl"])
+  ),
+  terms_2 = c(
+    col_sums(doc_term_mx[inds_2, "methadon"]),
+    col_sums(doc_term_mx[inds_2, "suboxon"]),
+    col_sums(doc_term_mx[inds_2, "fentanyl"])
+  ),
+  docs_2 = c(
+    col_sums(doc_term_mx_bin[inds_2, "methadon"]),
+    col_sums(doc_term_mx_bin[inds_2, "suboxon"]),
+    col_sums(doc_term_mx_bin[inds_2, "fentanyl"])
+  )
+) |> 
+  mutate(terms_per_doc_1 = terms_1 / length(inds_1),
+         pct_docs_1 = docs_1 / length(inds_1),
+         terms_per_doc_2 = terms_2 / length(inds_2),
+         pct_docs_2 = docs_2 / length(inds_2))
+
+term_counts
+```
+
+```{r}
+#| label: freq figures
+
+# Reshape data to plot
+term_counts_toplot <- term_counts |> 
+  pivot_longer(-keyword,
+               names_pattern = "([a-zA-Z_]+)_([0-9])",
+               names_to = c(".value", "set_num")) |> 
+  pivot_longer(-c(keyword, set_num)) |> 
+  mutate(set_cln = case_when(set_num == 1 ~ "Pre-COVID",
+                             set_num == 2 ~ "During COVID"),
+         name_cln = recode_values(name,
+                                  "terms" ~ "Appearances",
+                                  "docs" ~ "Tweets",
+                                  "terms_per_doc" ~ "Appearances per Tweet",
+                                  "pct_docs" ~ "Pct. of Tweets")) |> 
+  mutate(set_cln = factor(set_cln, levels = c("Pre-COVID", "During COVID")))
+
+pd <- position_dodge(width = 0.9)
+
+# Plot term counts
+term_counts_plot <- ggplot(term_counts_toplot |> 
+                             filter(name %in% c("terms_per_doc")),
+                           aes(x = set_cln, y = value, 
+                               fill = keyword, group = keyword)) +
+  geom_col(position = pd) +
+  geom_point(position = pd, shape = 21) +
+  geom_line(position = pd) +
+  labs(x = "Set",
+       y = "Appearances per Tweet",
+       fill = "Keyword") +
+  theme(legend.position = "bottom")
+
+ggsave(here("results", "term_counts_plot.png"),
+       term_counts_plot,
+       height = 6.5, width = 6.5, units = "in")
+```
