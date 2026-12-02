@@ -48,9 +48,9 @@ pacman::p_load(
   gt, knitr, kableExtra
 )
 
-DO_MODEL_FIT <- F
+DO_MODEL_FIT <- T
 
-DO_MODEL_COMBO <- F
+DO_MODEL_COMBO <- T
 ```
 
 # Load files
@@ -564,9 +564,15 @@ words_per_text <- map_dbl(
   }
 )
 
+# Identify short posts
 indices_too_short <- which(words_per_text < 4)
 
-indices_enough_words <- which(words_per_text >= 4)
+# We only need to remove them if they are part of the training set
+indices_too_short <- intersect(indices_too_short, 
+                               which(combo_df_long$source == "train"))
+
+# Also identify the indices we keep
+indices_enough_words <- setdiff(1:length(words_per_text), indices_too_short)
 
 # Remove anything below trigram IDF size
 tweet_text_corpus <- tweet_text_corpus[indices_enough_words]
@@ -584,21 +590,21 @@ After excluding some of the shortest tweets, we summarize the tweets excluded.
 combo_df_exc <- combo_df_long[indices_too_short,]
 
 # Summarize sources and therapies
-exc_summ <- combo_df_exc |> 
-  group_by(source, therapy_match, label) |> 
-  summarize(n = n()) |> 
-  ungroup() |> 
-  pivot_wider(names_from = label, values_from = n, values_fill = 0) |> 
-  mutate(total = positive + negative + neutral + `NA`,
-         .after = therapy_match) |> 
+exc_summ <- combo_df_exc |>
+  group_by(source, therapy_match, label) |>
+  summarize(n = n()) |>
+  ungroup() |>
+  pivot_wider(names_from = label, values_from = n, values_fill = 0) |>
+  mutate(total = positive + negative + neutral,
+         .after = therapy_match) |>
   arrange(desc(total))
 
 # Summarize sources alone
-exc_source_summ <- exc_summ |> 
-  group_by(source) |> 
-  summarize(n = sum(total)) |> 
-  ungroup() |> 
-  left_join(source_n_summ) |> 
+exc_source_summ <- exc_summ |>
+  group_by(source) |>
+  summarize(n = sum(total)) |>
+  ungroup() |>
+  left_join(source_n_summ) |>
   mutate(pct_tweets = n / source_tweets,
          pct_aspects = n / source_aspects)
 ```
@@ -1055,76 +1061,3 @@ dev.off()
 
 ```
 
-# 7: Frequency figures
-
-```{r}
-#| label: frequency counts
-
-term_counts <- tibble(
-  keyword = c("methadone", "suboxone", "fentanyl"),
-  terms_1 = c(
-    col_sums(doc_term_mx[inds_1, "methadon"]),
-    col_sums(doc_term_mx[inds_1, "suboxon"]),
-    col_sums(doc_term_mx[inds_1, "fentanyl"])
-  ),
-  docs_1 = c(
-    col_sums(doc_term_mx_bin[inds_1, "methadon"]),
-    col_sums(doc_term_mx_bin[inds_1, "suboxon"]),
-    col_sums(doc_term_mx_bin[inds_1, "fentanyl"])
-  ),
-  terms_2 = c(
-    col_sums(doc_term_mx[inds_2, "methadon"]),
-    col_sums(doc_term_mx[inds_2, "suboxon"]),
-    col_sums(doc_term_mx[inds_2, "fentanyl"])
-  ),
-  docs_2 = c(
-    col_sums(doc_term_mx_bin[inds_2, "methadon"]),
-    col_sums(doc_term_mx_bin[inds_2, "suboxon"]),
-    col_sums(doc_term_mx_bin[inds_2, "fentanyl"])
-  )
-) |> 
-  mutate(terms_per_doc_1 = terms_1 / length(inds_1),
-         pct_docs_1 = docs_1 / length(inds_1),
-         terms_per_doc_2 = terms_2 / length(inds_2),
-         pct_docs_2 = docs_2 / length(inds_2))
-
-term_counts
-```
-
-```{r}
-#| label: freq figures
-
-# Reshape data to plot
-term_counts_toplot <- term_counts |> 
-  pivot_longer(-keyword,
-               names_pattern = "([a-zA-Z_]+)_([0-9])",
-               names_to = c(".value", "set_num")) |> 
-  pivot_longer(-c(keyword, set_num)) |> 
-  mutate(set_cln = case_when(set_num == 1 ~ "Pre-COVID",
-                             set_num == 2 ~ "During COVID"),
-         name_cln = recode_values(name,
-                                  "terms" ~ "Appearances",
-                                  "docs" ~ "Tweets",
-                                  "terms_per_doc" ~ "Appearances per Tweet",
-                                  "pct_docs" ~ "Pct. of Tweets")) |> 
-  mutate(set_cln = factor(set_cln, levels = c("Pre-COVID", "During COVID")))
-
-pd <- position_dodge(width = 0.9)
-
-# Plot term counts
-term_counts_plot <- ggplot(term_counts_toplot |> 
-                             filter(name %in% c("terms_per_doc")),
-                           aes(x = set_cln, y = value, 
-                               fill = keyword, group = keyword)) +
-  geom_col(position = pd) +
-  geom_point(position = pd, shape = 21) +
-  geom_line(position = pd) +
-  labs(x = "Set",
-       y = "Appearances per Tweet",
-       fill = "Keyword") +
-  theme(legend.position = "bottom")
-
-ggsave(here("results", "term_counts_plot.png"),
-       term_counts_plot,
-       height = 6.5, width = 6.5, units = "in")
-```
