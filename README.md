@@ -11,14 +11,16 @@ to predict aspect-level sentiment about Twitter posts related to chronic pain th
 
 * `analysis/` contains the source Quarto Markdown file that
 implements the analyses for the project.
-* `data/` contains the training, test, and evaluation data, along with the intermediate trained SVM models
-* `drafts/` contains drafts of the project report
-* `literature/` contains the assignment and data brief
+* `data/` contains the training, test, and evaluation data.
+* `drafts/` contains drafts of the project report.
+* `literature/` contains the assignment and data brief.
+* `results/` is the destination for the trained SVM model R Data files.
 
 project structured using the [projectr](https://github.com/julia-wrobel/projectr) package.
 
 ## Replicating this analysis
 
-To replicate this analysis, first download the three necessary data files, which are not uploaded here for privacy. 
-run the file `Assignment_2_Taylor.qmd`. 
-If running it for the first time on your computer, 
+To replicate this analysis, run the file `Assignment_2_Taylor.qmd`. 
+If running it for the first time on your computer, set the two logical "switch" variables in the first chunk of the code,
+`DO_MODEL_FIT` and `DO_MODEL_COMBO`, to be `TRUE`. After trained models are saved in the `results` folder, 
+these can be switched to `FALSE` to save processing time.
