@@ -1064,7 +1064,7 @@ plot_test_top_ther <- ggplot(test_top_summ |> filter(ther_n_rank <= 6),
 
 plot_test_top_ther
 
-ggsave(here("drafts", "term_counts_plot.png"),
+ggsave(here("drafts", "sentiment_dist_plot.png"),
        plot_test_top_ther,
        height = 6.5, width = 6.5, units = "in")
 ```
