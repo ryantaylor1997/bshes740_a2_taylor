@@ -48,9 +48,9 @@ pacman::p_load(
   gt, knitr, kableExtra
 )
 
-DO_MODEL_FIT <- T
+DO_MODEL_FIT <- F
 
-DO_MODEL_COMBO <- T
+DO_MODEL_COMBO <- F
 ```
 
 # Load files
@@ -788,6 +788,30 @@ k_table <- tibble(
   unnest_wider(f1) |> 
   mutate(f1_macro = rowSums(across(matches("f1")), na.rm = T) / 3) |> 
   arrange(desc(f1_macro))
+
+k_table_cln <- k_table |> 
+  gt() |> 
+  opt_table_font(font = "Times New Roman") |> 
+  cols_label(
+    k_num = "K",
+    accuracy = "Accuracy",
+    f1_negative = "Negative",
+    f1_neutral = "Neutral",
+    f1_positive = "Positive",
+    f1_macro = "Macro Avg."
+  ) |> 
+  fmt_number(columns = -k_num, decimals = 3) |> 
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels(columns = -matches("f1_n|f1_p"))
+  ) |> 
+  tab_spanner(
+    label = md("**F1**"),
+    columns = matches("f1")
+  )
+
+gtsave(k_table_cln,
+       filename = here("drafts", "knn_performance_table.png"))
 ```
 
 ## SVM
@@ -924,6 +948,34 @@ model_stats <- model_res_tbl |>
   # Sort by macro-average F1
   arrange(desc(f1_macro)) |> 
   select(model_num, all_of(names(model_tbl)), everything())
+
+model_stats_cln <- model_stats |> 
+  select(-model_num) |> 
+  mutate(weights = if_else(weights == "NULL", "none", weights)) |> 
+  gt() |> 
+  opt_table_font(font = "Times New Roman") |> 
+  cols_label(
+    kernel = "Kernel",
+    cost = "Cost",
+    weights = "Class Weights",
+    accuracy = "Accuracy",
+    f1_negative = "Negative",
+    f1_neutral = "Neutral",
+    f1_positive = "Positive",
+    f1_macro = "Macro Avg."
+  ) |> 
+  fmt_number(columns = accuracy:f1_macro, decimals = 3) |> 
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels(columns = -matches("f1_n|f1_p"))
+  ) |> 
+  tab_spanner(
+    label = md("**F1**"),
+    columns = matches("f1")
+  )
+
+gtsave(model_stats_cln,
+       filename = here("drafts", "svm_performance_table.png"))
 ```
 
 ```{r}
@@ -979,23 +1031,16 @@ test_pred_df <- test_pred_df |>
 ```{r}
 #| label: plot sentiment distributions
 
-test_top <- ther_tally |>
-  filter(source == "eval") |>
-  distinct(therapy_match, source_ther_n, ther_source_pct) |>
-  arrange(desc(ther_source_pct)) |> 
-  slice_head(n=6)
-
 test_top_summ <- test_pred_df |> 
   group_by(therapy_match) |> 
   mutate(ther_n = n()) |> 
   ungroup() |> 
   mutate(ther_n_rank = dense_rank(-ther_n)) |> 
-  filter(ther_n_rank <= 6) |> 
   mutate(therapy_label = paste0(therapy_match, "\n(N = ", 
                                 scales::label_comma()(ther_n), ")")) |> 
   mutate(therapy_match = fct_reorder(therapy_match, ther_n, .desc = T),
          therapy_label = fct_reorder(therapy_label, ther_n, .desc = T)) |> 
-  group_by(therapy_match, ther_n, therapy_label, label_pred) |> 
+  group_by(therapy_match, ther_n, ther_n_rank, therapy_label, label_pred) |> 
   summarize(ther_label_n = n()) |> 
   ungroup() |> 
   group_by(therapy_match) |> 
@@ -1006,7 +1051,7 @@ test_top_summ <- test_pred_df |>
   mutate(pct_lower = map_dbl(pct_test, \(x) x$conf.int[1]),
          pct_upper = map_dbl(pct_test, \(x) x$conf.int[2]))
 
-plot_test_top_ther <- ggplot(test_top_summ,
+plot_test_top_ther <- ggplot(test_top_summ |> filter(ther_n_rank <= 6),
                              aes(x = therapy_label, y = label_ther_pct, fill = label_pred)) +
   geom_col(position = "dodge") +
   geom_errorbar(aes(ymin = pct_lower, ymax = pct_upper),
@@ -1018,45 +1063,79 @@ plot_test_top_ther <- ggplot(test_top_summ,
        fill = "Sentiment")
 
 plot_test_top_ther
+
+ggsave(here("drafts", "term_counts_plot.png"),
+       plot_test_top_ther,
+       height = 6.5, width = 6.5, units = "in")
 ```
 
+# Word Clouds
 
-# 6: Word Clouds
+To visualize the data, we make word clouds for the training data labeled as positive, negative, and neutral.
 
 ```{r}
 #| label: word clouds
 
-wordcloud(tweet_text_corpus[inds_1], 
-          min.freq=10, 
-          max.words=200, 
-          scale=c(1.5,.1), 
-          random.order=FALSE, 
-          colors=brewer.pal(9, "Set1"))
+# Identify positive, negative, and neutral in training data
+train_asp_pos <- combo_df_filter |> 
+  filter(source == "train" & label_adj == "positive") |> 
+  distinct(asp_num) |> pull(asp_num) |> 
+  as.character()
 
-wordcloud(tweet_text_corpus[inds_2], 
-          min.freq=10, 
-          max.words=200, 
-          scale=c(1.5,.1), 
-          random.order=FALSE, 
-          colors=brewer.pal(9, "Set1"))
+train_asp_neut <- combo_df_filter |> 
+  filter(source == "train" & label_adj == "neutral") |> 
+  distinct(asp_num) |> pull(asp_num) |> 
+  as.character()
+
+train_asp_neg <- combo_df_filter |> 
+  filter(source == "train" & label_adj == "negative") |> 
+  distinct(asp_num) |> pull(asp_num) |> 
+  as.character()
+
+# Split corpus by sentiment
+corpus_train_pos <- corpus_train[which(names(corpus_train) %in% train_asp_pos)]
+
+corpus_train_neut <- corpus_train[which(names(corpus_train) %in% train_asp_neut)]
+
+corpus_train_neg <- corpus_train[which(names(corpus_train) %in% train_asp_neg)]
+
+# Remove therapy mask
+removeMasks <- function(x) gsub("\\<therapy\\>", "", x)
+
+corpus_train_pos <- tm_map(corpus_train_pos, 
+                           content_transformer(removeMasks))
+corpus_train_neut <- tm_map(corpus_train_neut, 
+                           content_transformer(removeMasks))
+corpus_train_neg <- tm_map(corpus_train_neg, 
+                           content_transformer(removeMasks))
+
 
 # Save to files
-png(here("results", "cloud1.png"), width = 800, height = 800, res = 400)
-wordcloud(tweet_text_corpus[inds_1], 
-                min.freq=10, 
-                max.words=200, 
-                scale=c(1.5,.1), 
-                random.order=FALSE, 
-                colors=brewer.pal(9, "Set1"))
+png(here("drafts", "cloud_pos.png"), width = 800, height = 800, res = 400)
+wordcloud(corpus_train_pos, 
+          min.freq=10, 
+          max.words=200, 
+          scale=c(1.5,.1), 
+          random.order=FALSE, 
+          colors=brewer.pal(9, "Set1"))
 dev.off()
 
-png(here("results", "cloud2.png"), width = 800, height = 800, res = 400)
-wordcloud(tweet_text_corpus[inds_2], 
-                min.freq=10, 
-                max.words=200, 
-                scale=c(1.5,.1), 
-                random.order=FALSE, 
-                colors=brewer.pal(9, "Set1"))
+png(here("drafts", "cloud_neut.png"), width = 800, height = 800, res = 400)
+wordcloud(corpus_train_neut, 
+          min.freq=10, 
+          max.words=200, 
+          scale=c(1.5,.1), 
+          random.order=FALSE, 
+          colors=brewer.pal(9, "Set1"))
+dev.off()
+
+png(here("drafts", "cloud_neg.png"), width = 800, height = 800, res = 400)
+wordcloud(corpus_train_neg, 
+          min.freq=10, 
+          max.words=200, 
+          scale=c(1.5,.1), 
+          random.order=FALSE, 
+          colors=brewer.pal(9, "Set1"))
 dev.off()
 
 ```

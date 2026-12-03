@@ -1,6 +1,4 @@
-# bshes740_a2_taylor
-
-## BSHES 740 Assignment 2
+# BSHES 740 Assignment 2
 
 This project organizes work for Assignment 2 in BSHES 740 Fall 2026.
 
@@ -12,9 +10,9 @@ to predict aspect-level sentiment about Twitter posts related to chronic pain th
 * `analysis/` contains the source Quarto Markdown file that
 implements the analyses for the project.
 * `data/` contains the training, test, and evaluation data.
-* `drafts/` contains drafts of the project report.
+* `drafts/` contains drafts of the project report and figures for the report.
 * `literature/` contains the assignment and data brief.
-* `results/` is the destination for the trained SVM model R Data files.
+* `results/` is the destination for the trained SVM model R Data files. These are ignored by github to save storage space.
 
 project structured using the [projectr](https://github.com/julia-wrobel/projectr) package.
 
